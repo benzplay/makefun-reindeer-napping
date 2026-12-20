@@ -1,198 +1,345 @@
-import math, os, struct, zlib
+#!/usr/bin/env python3
+"""Wordless gag: the reindeer clocked out early, Santa did not.
 
-W = H = 1024
-px = bytearray(W * H * 3)
+Pure-stdlib renderer (math/os/struct/zlib). Draws at 2x and box-downsamples
+to a 1024x1024 PNG. Output: $OUTPUT or /output/entry.png.
+"""
+import math
+import os
+import struct
+import zlib
 
-def setp(x, y, c):
-    if 0 <= x < W and 0 <= y < H:
-        i = (y * W + x) * 3
-        px[i:i+3] = bytes(c)
+S = 2                 # supersampling factor
+W = H = 1024          # final size
+CW, CH = W * S, H * S
 
-def blend(x, y, c, a):
-    if 0 <= x < W and 0 <= y < H:
-        i = (y * W + x) * 3
-        for k in range(3):
-            px[i+k] = int(px[i+k] * (1-a) + c[k] * a)
 
-def ellipse(cx, cy, rx, ry, c, rot=0.0):
-    co, si = math.cos(rot), math.sin(rot)
-    R = int(max(rx, ry)) + 2
-    for y in range(int(cy-R), int(cy+R+1)):
-        for x in range(int(cx-R), int(cx+R+1)):
-            dx, dy = x-cx, y-cy
-            u = (dx*co + dy*si) / rx
-            v = (-dx*si + dy*co) / ry
-            if u*u + v*v <= 1:
-                setp(x, y, c)
+def mix(a, b, t):
+    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
-def circle(cx, cy, r, c):
-    ellipse(cx, cy, r, r, c)
 
-def poly(pts, c):
-    xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-    for y in range(int(min(ys)), int(max(ys)+1)):
-        nodes = []
-        for i in range(len(pts)):
-            x1, y1 = pts[i]; x2, y2 = pts[(i+1) % len(pts)]
-            if (y1 <= y < y2) or (y2 <= y < y1):
-                nodes.append(x1 + (y-y1) * (x2-x1) / (y2-y1))
-        nodes.sort()
-        for i in range(0, len(nodes)-1, 2):
-            for x in range(int(nodes[i]), int(nodes[i+1]+1)):
-                setp(x, y, c)
+class Canvas:
+    def __init__(self):
+        self.px = bytearray(CW * CH * 3)
 
-def line(x1, y1, x2, y2, w, c):
-    steps = int(max(abs(x2-x1), abs(y2-y1))) + 1
-    for i in range(steps+1):
-        t = i / steps
-        circle(x1+(x2-x1)*t, y1+(y2-y1)*t, w/2, c)
+    def span(self, x0, x1, y, color, alpha=255):
+        """Fill one horizontal run, coordinates in final-image units."""
+        yy = int(round(y * S))
+        if yy < 0 or yy >= CH:
+            return
+        xa = max(0, int(round(x0 * S)))
+        xb = min(CW - 1, int(round(x1 * S)))
+        if xb < xa:
+            return
+        base = yy * CW * 3
+        if alpha >= 255:
+            self.px[base + xa * 3: base + (xb + 1) * 3] = bytes(color) * (xb - xa + 1)
+        else:
+            inv = 255 - alpha
+            for x in range(xa, xb + 1):
+                i = base + x * 3
+                self.px[i] = (color[0] * alpha + self.px[i] * inv) // 255
+                self.px[i + 1] = (color[1] * alpha + self.px[i + 1] * inv) // 255
+                self.px[i + 2] = (color[2] * alpha + self.px[i + 2] * inv) // 255
 
-def arc(cx, cy, r, a1, a2, w, c):
-    steps = 90
-    prev = None
-    for i in range(steps+1):
-        a = a1 + (a2-a1) * i / steps
-        p = (cx + r*math.cos(a), cy + r*math.sin(a))
-        if prev:
-            line(prev[0], prev[1], p[0], p[1], w, c)
-        prev = p
+    def rect(self, x, y, w, h, color, alpha=255):
+        for row in range(int(h * S)):
+            self.span(x, x + w, y + row / S, color, alpha)
 
-# sky gradient
-for y in range(H):
-    t = y / H
-    c = (int(16+30*t), int(28+42*t), int(72+58*t))
-    for x in range(W):
-        setp(x, y, c)
-# stars (deterministic)
-seed = 12345
-for _ in range(170):
-    seed = (seed * 1103515245 + 12345) % (2**31)
-    x = seed % W
-    seed = (seed * 1103515245 + 12345) % (2**31)
-    y = seed % 560
-    r = 2 + seed % 3
-    circle(x, y, r, (255, 244, 190))
-# moon + glow
-for y in range(0, 410):
-    for x in range(650, W):
-        d = math.hypot(x-875, y-185)
-        if d < 215:
-            blend(x, y, (255, 238, 170), 0.24 * (1 - d/215) ** 2)
-circle(875, 185, 82, (255, 240, 185))
-circle(845, 160, 14, (238, 220, 160)); circle(900, 215, 10, (238, 220, 160))
-# distant pines
-for bx, s in [(60,1.0),(150,.75),(935,.9),(1000,.7)]:
-    poly([(bx,640-210*s),(bx-58*s,640),(bx+58*s,640)], (18,74,58))
-    poly([(bx,560-210*s),(bx-46*s,560),(bx+46*s,560)], (22,92,68))
-    poly([(bx,640),(bx-8,640),(bx+8,640),(bx+8,680),(bx-8,680)], (90,55,30))
-# snow ground
-ellipse(512, 1080, 760, 430, (238,246,255))
-ellipse(150, 1010, 420, 240, (222,236,250))
-ellipse(900, 1020, 430, 250, (228,240,252))
+    def ellipse(self, cx, cy, rx, ry, color, alpha=255):
+        steps = max(1, int(ry * S))
+        for k in range(-steps, steps + 1):
+            dy = k / S
+            f = 1.0 - (dy / ry) ** 2
+            if f < 0:
+                continue
+            dx = rx * math.sqrt(f)
+            self.span(cx - dx, cx + dx, cy + dy, color, alpha)
 
-BROWN=(150,92,52); DARK=(105,60,34); TAN=(226,178,124); CREAM=(255,232,196)
-RED=(196,38,44); GOLD=(245,184,64); GREEN=(34,120,74)
+    def circle(self, cx, cy, r, color, alpha=255):
+        self.ellipse(cx, cy, r, r, color, alpha)
 
-# sleigh (right, waiting)
-line(650, 782, 955, 782, 14, GOLD)                 # runner
-arc(955, 748, 38, -1.2, 1.4, 13, GOLD)
-line(700, 782, 725, 700, 12, GOLD); line(900, 782, 885, 700, 12, GOLD)
-poly([(665,700),(945,700),(905,640),(700,640)], RED)   # body
-poly([(665,700),(945,700),(930,668),(680,668)], (150,24,32))
-line(700, 640, 905, 640, 16, GOLD)
-# gift sack in sleigh
-ellipse(805, 585, 105, 92, GREEN)
-poly([(760,520),(850,520),(825,470),(785,470)], (26,96,58))
-for (gx,gy,gc) in [(745,585,RED),(805,545,GOLD),(860,600,(70,130,220)),(790,625,(240,120,170))]:
-    poly([(gx-26,gy-24),(gx+26,gy-24),(gx+26,gy+24),(gx-26,gy+24)], gc)
-    line(gx, gy-24, gx, gy+24, 8, CREAM); line(gx-26, gy, gx+26, gy, 8, CREAM)
-# Santa standing impatient, arms crossed, beside sleigh
-circle(628, 470, 42, (255,205,170))                # face
-ellipse(628, 535, 58, 62, (245,245,245))           # beard
-poly([(578,452),(678,452),(640,368)], RED)         # hat
-ellipse(628, 452, 56, 16, (255,255,255)); circle(642, 372, 20, (255,255,255))
-circle(612, 472, 6, (40,30,30)); circle(645, 472, 6, (40,30,30))
-line(596, 456, 620, 466, 8, (90,80,80))            # angled impatient brows
-line(660, 456, 637, 466, 8, (90,80,80))
-line(608, 500, 648, 500, 7, (150,70,60))           # flat, unimpressed mouth
-line(608, 500, 602, 506, 6, (150,70,60)); line(648, 500, 654, 506, 6, (150,70,60))
-ellipse(628, 640, 72, 105, RED)                    # coat
-line(628, 545, 628, 735, 18, (255,255,255))
-line(570, 610, 690, 660, 34, (165,28,36))          # crossed arms
-line(690, 610, 570, 660, 34, (180,32,40))
-circle(578, 652, 17, (255,205,170)); circle(682, 652, 17, (255,205,170))
-line(600, 735, 595, 800, 36, (60,45,45)); line(660, 735, 672, 800, 36, (60,45,45))
-ellipse(592, 808, 34, 14, (35,28,28)); ellipse(680, 808, 34, 14, (35,28,28))
-# tapping boot motion arcs
-arc(700, 800, 34, -0.7, 0.8, 6, (120,150,190))
-arc(700, 800, 54, -0.7, 0.8, 6, (150,180,215))
+    def polygon(self, pts, color, alpha=255):
+        ys = [p[1] for p in pts]
+        y = math.floor(min(ys))
+        while y <= math.ceil(max(ys)):
+            hits = []
+            for i in range(len(pts)):
+                x1, y1 = pts[i]
+                x2, y2 = pts[(i + 1) % len(pts)]
+                if (y1 <= y < y2) or (y2 <= y < y1):
+                    hits.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+            hits.sort()
+            for i in range(0, len(hits) - 1, 2):
+                self.span(hits[i], hits[i + 1], y, color, alpha)
+            y += 1 / S
 
-# pillow gift under reindeer head
-poly([(38,758),(248,758),(248,852),(38,852)], (70,130,220))
-line(105, 758, 105, 852, 14, GOLD); line(38, 805, 248, 805, 14, GOLD)
-ellipse(72, 744, 32, 17, GOLD, .6); ellipse(122, 744, 32, 17, GOLD, -.6)
-circle(97, 748, 11, (215,150,40))
+    def thick_line(self, p1, p2, width, color, alpha=255):
+        dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        n = max(2, int(dist / 2))
+        for i in range(n + 1):
+            t = i / n
+            self.circle(p1[0] + (p2[0] - p1[0]) * t,
+                        p1[1] + (p2[1] - p1[1]) * t, width / 2, color, alpha)
 
-# reindeer lying curled, centre-left
-ellipse(390, 745, 235, 105, BROWN, -0.06)          # body
-ellipse(405, 775, 190, 72, TAN, -0.04)             # belly
-# folded legs
-line(270, 820, 420, 838, 42, DARK); line(430, 835, 565, 818, 42, DARK)
-ellipse(430, 840, 34, 18, (60,38,26)); ellipse(572, 816, 34, 18, (60,38,26))
-# tail
-ellipse(598, 712, 24, 15, CREAM, .6)
-# neck + head resting on pillow
-line(250, 700, 215, 660, 92, BROWN)
-ellipse(205, 650, 105, 78, BROWN, -0.35)           # head
-ellipse(138, 690, 58, 40, TAN, -0.35)              # muzzle
-circle(92, 706, 24, (215,45,52))                   # red nose, dimmed by sleep
-circle(84, 698, 7, (255,150,150))
-# closed eye + peaceful mouth
-arc(205, 640, 30, 0.15*math.pi, 0.85*math.pi, 9, (45,28,20))
-arc(140, 712, 20, 0.1*math.pi, 0.7*math.pi, 6, (90,50,35))
-ellipse(258, 612, 20, 34, TAN, .7)                 # ear flopped
-# antlers
-for sx, flip in [(235,1),(275,1)]:
-    line(sx, 585, sx+38, 470, 15, (120,82,48))
-    line(sx+18, 530, sx-28, 478, 11, (120,82,48))
-    line(sx+30, 495, sx+78, 452, 11, (120,82,48))
-    line(sx+38, 470, sx+30, 415, 10, (120,82,48))
-# harness HALF on: one strap buckled over shoulder...
-arc(330, 735, 118, -1.35, 1.25, 26, RED)
-for a in [-0.9,-0.35,0.25,0.8]:
-    circle(330+118*math.cos(a), 735+118*math.sin(a), 13, GOLD)
-# ...other strap loose, dangling in snow toward sleigh, unbuckled
-pts=[(455,660),(545,705),(578,792),(542,866),(472,896)]
-for i in range(len(pts)-1):
-    line(pts[i][0],pts[i][1],pts[i+1][0],pts[i+1][1],24,RED)
-for (bx,by) in [(545,705),(568,812),(512,884)]:
-    circle(bx,by,12,GOLD)
-# open buckle at loose end
-line(472,872,416,872,10,GOLD); line(416,872,416,922,10,GOLD)
-line(416,922,472,922,10,GOLD); line(472,922,472,872,10,GOLD)
-line(416,897,448,897,8,GOLD)  # buckle tongue, unfastened
-# sleep bubbles rising (wordless)
-for (bx,by,br) in [(150,560,16),(120,505,24),(160,435,34),(130,350,46)]:
-    circle(bx,by,br,(210,230,255))
-    circle(bx-br//3,by-br//3,max(4,br//4),(255,255,255))
-# crescent in biggest bubble
-circle(142,342,26,GOLD); circle(158,334,23,(210,230,255))
-# snow sparkles foreground
-seed=999
-for _ in range(90):
-    seed=(seed*1103515245+12345)%(2**31); x=seed%W
-    seed=(seed*1103515245+12345)%(2**31); y=700+seed%300
-    circle(x,y,3,(255,255,255))
+    def polyline(self, pts, width, color, alpha=255):
+        for a, b in zip(pts, pts[1:]):
+            self.thick_line(a, b, width, color, alpha)
 
-out = os.environ.get("OUTPUT", "/output/entry.png")
-os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-raw = b"".join(b"\x00" + bytes(px[y*W*3:(y+1)*W*3]) for y in range(H))
+    def arc(self, cx, cy, r, a0, a1, width, color, alpha=255):
+        n = max(8, int(abs(a1 - a0) * r / 3))
+        pts = [(cx + r * math.cos(a0 + (a1 - a0) * i / n),
+                cy + r * math.sin(a0 + (a1 - a0) * i / n)) for i in range(n + 1)]
+        self.polyline(pts, width, color, alpha)
+        return pts
+
+
+# palette
+NAVY_TOP = (13, 24, 66)
+NAVY_LOW = (31, 52, 110)
+SNOW = (226, 238, 252)
+SNOW_SHADE = (198, 219, 245)
+PINE = (17, 84, 62)
+PINE_DARK = (11, 62, 47)
+TRUNK = (92, 58, 34)
+BROWN = (146, 90, 52)
+BROWN_DARK = (104, 60, 32)
+TAN = (222, 178, 128)
+ANTLER = (110, 72, 40)
+RED = (196, 30, 42)
+RED_DARK = (150, 20, 34)
+GOLD = (244, 183, 49)
+CREAM = (252, 240, 200)
+SKIN = (248, 196, 160)
+WHITE = (250, 250, 248)
+BLACK = (32, 26, 30)
+GREEN_SACK = (24, 116, 66)
+
+
+def sky(c):
+    for row in range(H):
+        c.rect(0, row, W, 1, mix(NAVY_TOP, NAVY_LOW, row / H))
+    # deterministic stars
+    seed = 20261220
+    for _ in range(260):
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        x = seed % W
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        y = seed % 700
+        r = 1.2 + (seed % 3) * 0.8
+        c.circle(x, y, r, CREAM, 200)
+    # moon with radial glow: many faint rings so the falloff stays smooth
+    for i in range(26, 0, -1):
+        r = 82 + i * 6
+        c.circle(862, 178, r, (250, 232, 170), 5)
+    c.circle(862, 178, 82, (253, 238, 186))
+    c.circle(832, 152, 15, (238, 218, 160))
+    c.circle(892, 208, 11, (238, 218, 160))
+    c.circle(878, 138, 8, (242, 226, 172))
+
+
+def pine(c, x, base, h, color):
+    c.rect(x - 7, base - 26, 14, 30, TRUNK)
+    for i, frac in enumerate([1.0, 0.78, 0.55]):
+        w = h * 0.34 * frac
+        top = base - h + i * h * 0.26
+        bot = top + h * 0.52
+        c.polygon([(x - w, bot), (x + w, bot), (x, top)], color)
+
+
+def ground(c):
+    c.ellipse(430, 1180, 880, 470, SNOW_SHADE)
+    c.ellipse(700, 1210, 820, 470, SNOW)
+
+
+def gift(c, x, y, w, h, body, ribbon):
+    c.rect(x, y, w, h, body)
+    c.rect(x + w / 2 - 6, y, 12, h, ribbon)
+    c.rect(x, y + h / 2 - 6, w, 12, ribbon)
+
+
+def sleigh(c):
+    # runners and legs first
+    c.polyline([(655, 792), (940, 792)], 11, GOLD)
+    c.arc(940, 766, 27, math.pi / 2, -math.pi / 2, 11, GOLD)
+    c.thick_line((712, 700), (690, 790), 10, GOLD)
+    c.thick_line((880, 700), (898, 790), 10, GOLD)
+    # body
+    c.polygon([(668, 648), (938, 648), (912, 706), (694, 706)], RED_DARK)
+    c.rect(662, 636, 282, 16, GOLD)
+    # bulging gift sack
+    c.circle(818, 562, 108, GREEN_SACK)
+    c.polygon([(778, 478), (858, 478), (836, 430), (800, 430)], (18, 94, 54))
+    gift(c, 724, 540, 58, 58, (206, 44, 54), CREAM)
+    gift(c, 796, 492, 58, 58, GOLD, CREAM)
+    gift(c, 842, 556, 58, 58, (66, 118, 208), CREAM)
+    gift(c, 778, 588, 58, 58, (240, 130, 170), CREAM)
+
+
+def santa(c):
+    cx = 622
+    # tapping boot + planted boot
+    c.rect(cx - 52, 700, 34, 84, (52, 40, 44))
+    c.ellipse(cx - 34, 792, 34, 15, BLACK)
+    c.thick_line((cx + 26, 706), (cx + 52, 776), 34, (52, 40, 44))
+    c.ellipse(cx + 62, 786, 36, 15, BLACK)
+    for r in (22, 38):  # impatient toe-tap ripples
+        c.arc(cx + 96, 786, r, -1.1, 1.1, 5, (120, 150, 200))
+    # coat
+    c.ellipse(cx, 618, 82, 112, RED)
+    c.rect(cx - 11, 522, 22, 196, WHITE)
+    c.rect(cx - 82, 700, 164, 18, WHITE)
+    # beard and face
+    c.ellipse(cx, 506, 60, 66, WHITE)
+    c.ellipse(cx, 452, 44, 36, SKIN)
+    c.ellipse(cx, 488, 40, 20, WHITE)          # moustache mass
+    c.circle(cx, 468, 10, (238, 168, 132))     # nose
+    c.arc(cx, 512, 16, math.pi * 1.15, math.pi * 1.85, 6, (140, 60, 54))  # grumpy mouth
+    # hat
+    c.polygon([(cx - 52, 428), (cx + 52, 428), (cx + 8, 336)], RED)
+    c.ellipse(cx, 428, 58, 16, WHITE)
+    c.circle(cx + 10, 330, 21, WHITE)
+    # eyes and angry brows on top of the brim line so they stay visible
+    c.circle(cx - 17, 456, 5, BLACK)
+    c.circle(cx + 17, 456, 5, BLACK)
+    c.thick_line((cx - 36, 436), (cx - 8, 450), 9, BLACK)
+    c.thick_line((cx + 36, 436), (cx + 8, 450), 9, BLACK)
+    # crossed arms, drawn over the coat
+    c.thick_line((cx - 66, 566), (cx + 58, 646), 40, RED_DARK)
+    c.thick_line((cx + 66, 566), (cx - 58, 646), 40, RED_DARK)
+    c.thick_line((cx - 66, 566), (cx + 58, 646), 30, RED)
+    c.thick_line((cx + 66, 566), (cx - 58, 646), 30, RED)
+    c.circle(cx + 62, 650, 17, SKIN)
+    c.circle(cx - 62, 650, 17, SKIN)
+
+
+def bell(c, x, y, r=13):
+    c.circle(x, y, r, GOLD)
+    c.circle(x - r * 0.3, y - r * 0.3, r * 0.32, (255, 226, 150))
+    c.circle(x, y + r * 0.35, r * 0.22, (150, 100, 20))
+
+
+def reindeer(c):
+    # gift used as a pillow
+    gift(c, 36, 748, 212, 96, (66, 118, 208), GOLD)
+    c.ellipse(118, 740, 30, 15, GOLD)
+    c.ellipse(168, 740, 30, 15, GOLD)
+    # antlers behind the head
+    for bx, lean in [(238, -26), (292, 18)]:
+        c.polyline([(bx, 596), (bx + lean, 470), (bx + lean - 6, 408)], 13, ANTLER)
+        c.thick_line((bx + lean * 0.6, 512), (bx + lean - 52, 452), 10, ANTLER)
+        c.thick_line((bx + lean * 0.85, 462), (bx + lean + 44, 414), 10, ANTLER)
+    # body lying on its side
+    c.ellipse(428, 716, 252, 120, BROWN)
+    c.ellipse(662, 688, 30, 24, TAN)                       # tail
+    c.ellipse(438, 752, 190, 80, TAN)                      # belly
+    c.ellipse(356, 830, 118, 27, BROWN_DARK)               # folded legs
+    c.ellipse(548, 830, 104, 27, BROWN_DARK)
+    c.ellipse(258, 826, 34, 20, (70, 42, 26))               # hooves
+    c.ellipse(636, 826, 34, 20, (70, 42, 26))
+    # head resting on the gift
+    c.ellipse(214, 672, 118, 96, BROWN)
+    c.ellipse(272, 606, 34, 22, TAN)                       # ear
+    c.ellipse(128, 706, 62, 44, TAN)                       # muzzle
+    c.circle(76, 694, 24, RED)                             # nose
+    c.circle(68, 686, 8, (255, 170, 170))
+    # closed eyes: two downward-curving lids
+    c.arc(196, 646, 30, math.pi * 0.15, math.pi * 0.85, 8, (58, 36, 24))
+    c.arc(262, 640, 22, math.pi * 0.15, math.pi * 0.85, 7, (58, 36, 24))
+    c.arc(122, 730, 20, math.pi * 0.1, math.pi * 0.7, 6, (120, 72, 44))  # content smile
+    # harness strap still on the shoulder, bells along it
+    pts = c.arc(428, 716, 148, -math.pi * 0.52, math.pi * 0.52, 30, RED)
+    for i in range(1, 7):
+        x, y = pts[int(i * (len(pts) - 1) / 7)]
+        bell(c, x, y)
+    # second strap slipped off, snaking loose on the snow, clear of the first
+    loose = [(612, 838), (566, 892), (478, 908), (430, 888)]
+    c.polyline(loose, 24, RED)
+    for x, y in [(588, 872), (516, 902), (462, 902)]:
+        bell(c, x, y, 12)
+    # open buckle, strap end stopping short of it
+    bx, by = 356, 872
+    c.polyline([(bx, by), (bx + 58, by), (bx + 58, by + 46), (bx, by + 46), (bx, by)], 9, GOLD)
+    c.thick_line((bx + 6, by + 23), (bx + 40, by + 23), 7, GOLD)  # loose prong
+
+
+def bubbles(c):
+    for x, y, r in [(118, 548, 19), (152, 482, 29), (126, 400, 41), (168, 306, 57)]:
+        c.circle(x, y, r, (205, 228, 252), 205)
+        c.circle(x - r * 0.35, y - r * 0.35, r * 0.22, WHITE, 230)
+    # tiny crescent moon dreaming inside the biggest bubble; the cut-out
+    # circle matches the bubble-over-sky blend so only the crescent shows
+    c.circle(162, 308, 25, GOLD)
+    c.circle(178, 298, 21, (166, 190, 220))
+
+
+def snowfall(c):
+    seed = 987654
+    for _ in range(220):
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        x = seed % W
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        y = seed % H
+        c.circle(x, y, 2.2, WHITE, 170)
+
+
+def render():
+    c = Canvas()
+    sky(c)
+    pine(c, 62, 716, 330, PINE)
+    pine(c, 150, 700, 240, PINE_DARK)
+    pine(c, 936, 706, 310, PINE)
+    pine(c, 1002, 716, 250, PINE_DARK)
+    ground(c)
+    sleigh(c)
+    santa(c)
+    reindeer(c)
+    bubbles(c)
+    snowfall(c)
+    return c
+
+
+def downsample(c):
+    """Box-average the 2x canvas down to 1024x1024 RGB rows."""
+    rows = []
+    for y in range(H):
+        row = bytearray(W * 3)
+        top = (2 * y) * CW * 3
+        bot = (2 * y + 1) * CW * 3
+        for x in range(W):
+            i = x * 6
+            o = x * 3
+            for ch in range(3):
+                row[o + ch] = (c.px[top + i + ch] + c.px[top + i + 3 + ch]
+                               + c.px[bot + i + ch] + c.px[bot + i + 3 + ch] + 2) // 4
+        rows.append(bytes(row))
+    return rows
+
+
 def chunk(tag, data):
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag+data) & 0xffffffff)
-png = b"\x89PNG\r\n\x1a\n"
-png += chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
-png += chunk(b"IDAT", zlib.compress(raw, 9))
-png += chunk(b"IEND", b"")
-with open(out, "wb") as f:
-    f.write(png)
-print(out, len(png))
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def write_png(path, rows):
+    raw = b"".join(b"\x00" + r for r in rows)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9))
+           + chunk(b"IEND", b""))
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(png)
+    return len(png)
+
+
+def main():
+    out = os.environ.get("OUTPUT") or "/output/entry.png"
+    size = write_png(out, downsample(render()))
+    print(f"wrote {out} ({size} bytes)")
+
+
+if __name__ == "__main__":
+    main()
